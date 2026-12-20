@@ -15,6 +15,7 @@
  *	- Expose CPLD version
  *	- Read fan speeds in RPM
  *	- Read/write fan PWM
+ *	- Switch fan control between host and EC
  *	- Read various temperature sensors
  *	- Read hardware buttons
  *	- Expose various LEDs
@@ -54,6 +55,11 @@
  *  v1.25: Fix vpd_bp_table and VPD logic to support table > 1
  *  v1.26: Added TS-551 config
  *  v1.27: Changed strncpy to strscpy for kernels > 7.2
+ *  v1.28: Fixed hwmon channel config arrays missing zero terminator (by mafredri)
+ *         Changed pwm channels to expose one per fan bank based on EC fan index (by mafredri)
+ *         Added pwmX_enable to switch between host and EC fan control (by mafredri)
+ *  v1.29: Added Qu805 / TS-865C (by LiboGuo)
+ *         Added TS-1253DU-RP (by katajakasa)
  */
 
 #include <linux/delay.h>
@@ -93,12 +99,16 @@ static DEVICE_ATTR(fw_version, 0444, qnap8528_fw_version_attr_show, NULL);
 static DEVICE_ATTR(cpld_version, 0444, qnap8528_cpld_version_attr_show, NULL);
 static DEVICE_ATTR(power_recovery, 0644, qnap8528_power_recovery_attr_show, qnap8528_power_recovery_attr_store);
 static DEVICE_ATTR(eup_mode, 0644, qnap8528_eup_mode_attr_show, qnap8528_eup_mode_attr_store);
+static DEVICE_ATTR(psu1_status, 0444, qnap8528_psu1_status_attr_show, NULL);
+static DEVICE_ATTR(psu2_status, 0444, qnap8528_psu2_status_attr_show, NULL);
 
 static struct attribute *qnap8528_ec_attrs[] = {
 	&dev_attr_fw_version.attr,
 	&dev_attr_cpld_version.attr,
 	&dev_attr_power_recovery.attr,
 	&dev_attr_eup_mode.attr,
+	&dev_attr_psu1_status.attr,
+	&dev_attr_psu2_status.attr,
 	NULL
 };
 
@@ -160,19 +170,23 @@ static struct platform_driver qnap8528_pdriver = {
 	.probe = qnap8528_probe
 };
 
-static u32 qnap8528_hwmon_temp_config[QNAP8528_HWMON_MAX_CHANNELS + 1] = {0};
+/*
+ * Channels 0 to QNAP8528_HWMON_MAX_CHANNELS, followed by the zero entry that
+ * ends each list for the hwmon core.
+ */
+static u32 qnap8528_hwmon_temp_config[QNAP8528_HWMON_MAX_CHANNELS + 2] = {0};
 static struct hwmon_channel_info qnap8528_hwmon_temp_chan_info = {
 	.type = hwmon_temp,
 	.config = qnap8528_hwmon_temp_config
 };
 
-static u32 qnap8528_hwmon_fan_config[QNAP8528_HWMON_MAX_CHANNELS + 1] = {0};
+static u32 qnap8528_hwmon_fan_config[QNAP8528_HWMON_MAX_CHANNELS + 2] = {0};
 static struct hwmon_channel_info qnap8528_hwmon_fan_chan_info = {
 	.type = hwmon_fan,
 	.config = qnap8528_hwmon_fan_config
 };
 
-static u32 qnap8528_hwmon_pwm_config[QNAP8528_HWMON_MAX_CHANNELS + 1] = {0};
+static u32 qnap8528_hwmon_pwm_config[QNAP8528_HWMON_MAX_CHANNELS + 2] = {0};
 static struct hwmon_channel_info qnap8528_hwmon_pwm_chan_info = {
 	.type = hwmon_pwm,
 	.config = qnap8528_hwmon_pwm_config
@@ -340,6 +354,12 @@ static umode_t qnap8528_ec_attr_check_visible(struct kobject *kobj, struct attri
 	if ((!data->config->features.pwr_recovery) && (strcmp(attr->name, "power_recovery") == 0))
 		return 0;
 
+	if ((!data->config->features.psu_status) && (strcmp(attr->name, "psu1_status") == 0))
+		return 0;
+
+	if ((!data->config->features.psu_status) && (strcmp(attr->name, "psu2_status") == 0))
+		return 0;
+
 	return attr->mode;
 }
 
@@ -380,6 +400,27 @@ static ssize_t qnap8528_power_recovery_attr_show(struct device *dev, struct devi
 	if (ret)
 		return ret;
 	return scnprintf(buf, PAGE_SIZE, "%d", val);
+}
+
+static ssize_t qnap8528_psu_status_show(int psu, char *buf)
+{
+	ssize_t ret;
+	u8 val;
+
+	ret = qnap8528_ec_read(QNAP8528_PSU_STATUS_REG, &val);
+	if (ret)
+		return ret;
+	return scnprintf(buf, PAGE_SIZE, "%d", (val >> psu) & 1);
+}
+
+static ssize_t qnap8528_psu1_status_attr_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return qnap8528_psu_status_show(1, buf);
+}
+
+static ssize_t qnap8528_psu2_status_attr_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return qnap8528_psu_status_show(2, buf);
 }
 
 static ssize_t qnap8528_power_recovery_attr_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
@@ -1032,10 +1073,66 @@ static int qnap8528_register_inputs(struct device *dev)
 	return 0;
 }
 
+/* PWM bank of EC fan index @fan, matching the register groups in qnap8528_fan_pwm_set() */
+static int qnap8528_fan_pwm_bank(int fan)
+{
+	if (fan >= 0 && fan <= 5)
+		return 0;
+	if (fan == 6 || fan == 7)
+		return 1;
+	if (fan >= 0x14 && fan <= 0x19)
+		return 2;
+	if (fan >= 0x1e && fan <= 0x23)
+		return 3;
+	return -1;
+}
+
+/*
+ * Mode register of each PWM bank. libuLinux_hal writes 0x10 to it before every
+ * duty write, as qnap8528_fan_pwm_set() does, and 0x80 for the EC's automatic
+ * mode; all of its EC-driven modes set bit 7, so pwmX_enable reads that bit.
+ */
+static const u16 qnap8528_fan_pwm_mode_regs[] = { 0x220, 0x223, 0x221, 0x222 };
+
+#define QNAP8528_FAN_PWM_MODE_HOST	0x10
+#define QNAP8528_FAN_PWM_MODE_EC_AUTO	0x80
+
+static int qnap8528_fan_pwm_enable_get(int fan)
+{
+	int bank = qnap8528_fan_pwm_bank(fan);
+	u8 value;
+	int ret;
+
+	if (bank < 0)
+		return -EINVAL;
+
+	ret = qnap8528_ec_read(qnap8528_fan_pwm_mode_regs[bank], &value);
+	if (ret)
+		return ret;
+	return (value & QNAP8528_FAN_PWM_MODE_EC_AUTO) ? 2 : 1;
+}
+
+static int qnap8528_fan_pwm_enable_set(int fan, long val)
+{
+	int bank = qnap8528_fan_pwm_bank(fan);
+
+	if (bank < 0)
+		return -EINVAL;
+
+	switch (val) {
+	case 1:
+		return qnap8528_ec_write(qnap8528_fan_pwm_mode_regs[bank], QNAP8528_FAN_PWM_MODE_HOST);
+	case 2:
+		return qnap8528_ec_write(qnap8528_fan_pwm_mode_regs[bank], QNAP8528_FAN_PWM_MODE_EC_AUTO);
+	default:
+		return -EINVAL;
+	}
+}
+
 static umode_t qnap8528_hwmon_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr, int channel)
 {
 	u8 val;
-	int i;
+	int i, bank, fan, lowest;
 	umode_t mode = 0;
 	struct qnap8528_dev_data *dev_data = (struct qnap8528_dev_data *)data;
 
@@ -1055,45 +1152,27 @@ static umode_t qnap8528_hwmon_is_visible(const void *data, enum hwmon_sensor_typ
 		}
 		break;
 	case hwmon_pwm:
-		channel += 1;
 		if (!dev_data->config->fans)
 			break;
 
+		/*
+		 * The channel is the EC fan index and config entries are that index
+		 * plus one. Each bank gets one pwm attribute, on the channel of its
+		 * lowest configured fan. This is decided without state because the
+		 * hwmon core calls this once per attribute.
+		 */
+		bank = qnap8528_fan_pwm_bank(channel);
+		if (bank < 0)
+			break;
+
+		lowest = -1;
 		for (i = 0; dev_data->config->fans[i]; i++) {
-			if (dev_data->config->fans[i] == channel) {
-				if (channel >= 0 && channel <= 5) {
-					if (!dev_data->hm_pwm_channels[0]) {
-						dev_data->hm_pwm_channels[0] = true;
-						mode = 0644;
-						break;
-					}
-				}
-
-				if (channel == 6 || channel == 7) {
-					if (!dev_data->hm_pwm_channels[1]) {
-						dev_data->hm_pwm_channels[1] = true;
-						mode = 0644;
-						break;
-					}
-				}
-
-				if (channel >= 0x14 && channel <= 0x19) {
-					if (!dev_data->hm_pwm_channels[2]) {
-						dev_data->hm_pwm_channels[2] = true;
-						mode = 0644;
-						break;
-					}
-				}
-
-				if (channel >= 0x1e && channel <= 0x23) {
-					if (!dev_data->hm_pwm_channels[3]) {
-						dev_data->hm_pwm_channels[3] = true;
-						mode = 0644;
-						break;
-					}
-				}
-			}
+			fan = dev_data->config->fans[i] - 1;
+			if (qnap8528_fan_pwm_bank(fan) == bank && (lowest < 0 || fan < lowest))
+				lowest = fan;
 		}
+		if (lowest == channel)
+			mode = 0644;
 		break;
 	default:
 		;
@@ -1119,7 +1198,10 @@ static int qnap8528_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		*val = ret;
 		return 0;
 	case hwmon_pwm:
-		ret = qnap8528_fan_pwm_get(channel);
+		if (attr == hwmon_pwm_enable)
+			ret = qnap8528_fan_pwm_enable_get(channel);
+		else
+			ret = qnap8528_fan_pwm_get(channel);
 		if (ret < 0)
 			return ret;
 		*val = ret;
@@ -1130,11 +1212,32 @@ static int qnap8528_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	return -ENOTSUPP;
 }
 
+/*
+ * A pwmX write is two EC writes (host mode, then duty); without this lock a
+ * pwmX_enable write could select EC control between them.
+ */
+static DEFINE_MUTEX(qnap8528_fan_pwm_lock);
+
 static int qnap8528_hwmon_write(struct device *dev, enum hwmon_sensor_types type, u32 attr, int channel, long val)
 {
-	if (type == hwmon_pwm)
-		return qnap8528_fan_pwm_set(channel, (val > 255) ? 255 : val);
-	return -ENOTSUPP;
+	int ret;
+
+	if (type != hwmon_pwm)
+		return -ENOTSUPP;
+
+	mutex_lock(&qnap8528_fan_pwm_lock);
+	switch (attr) {
+	case hwmon_pwm_input:
+		ret = qnap8528_fan_pwm_set(channel, (val > 255) ? 255 : val);
+		break;
+	case hwmon_pwm_enable:
+		ret = qnap8528_fan_pwm_enable_set(channel, val);
+		break;
+	default:
+		ret = -ENOTSUPP;
+	}
+	mutex_unlock(&qnap8528_fan_pwm_lock);
+	return ret;
 }
 
 static int qnap8528_register_hwmon(struct device *dev)
@@ -1145,11 +1248,8 @@ static int qnap8528_register_hwmon(struct device *dev)
 	for (i = 0; i < QNAP8528_HWMON_MAX_CHANNELS + 1; i++) {
 		qnap8528_hwmon_temp_config[i] = HWMON_T_INPUT;
 		qnap8528_hwmon_fan_config[i] = HWMON_F_INPUT;
-		qnap8528_hwmon_pwm_config[i] = HWMON_PWM_INPUT;
+		qnap8528_hwmon_pwm_config[i] = HWMON_PWM_INPUT | HWMON_PWM_ENABLE;
 	}
-
-	for (i = 0; i < QNAP8528_HWMON_PWM_BANKS; i++)
-		data->hm_pwm_channels[i] = false;
 
 	data->hwmon_dev = devm_hwmon_device_register_with_info(dev, DRVNAME, data, &qnap8528_hwmon_chip_info, NULL);
 	if (IS_ERR(data->hwmon_dev))
@@ -1310,7 +1410,7 @@ qnap8528_init_ret:
 
 MODULE_AUTHOR("0xGiddi <qnap8528@giddi.net>");
 MODULE_DESCRIPTION("QNAP IT8528 EC driver");
-MODULE_VERSION("1.27");
+MODULE_VERSION("1.29");
 MODULE_LICENSE("GPL");
 
 module_init(qnap8528_init);

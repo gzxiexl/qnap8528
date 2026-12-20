@@ -129,6 +129,7 @@ sudo ./build.sh --auto --rebuild
 - [Installation Instructions](#installation-instructions)
   - [Install instructions using DKMS](#install-instructions-using-dkms)
   - [Installing on TrueNAS Scale](#installing-on-truenas-scale)
+    - [Container-based build, loading and cooling](#container-based-build-loading-and-cooling)
     - [Compiling using Kylian's Docker container](#compiling-using-kylians-docker-container)
     - [Install Procedure](#install-procedure)
     - [Uninstall procedure](#uninstall-procedure)
@@ -141,6 +142,7 @@ sudo ./build.sh --auto --rebuild
   - [Vital Product Data (VPD) Entries](#vital-product-data-vpd-entries)
   - [EC Firmware version and CPLD version](#ec-firmware-version-and-cpld-version)
   - [Energy-using Products (EuP) and Power Recovery modes](#energy-using-products-eup-and-power-recovery-modes)
+  - [Redundant PSU Status](#redundant-psu-status)
   - [Buttons and switches](#buttons-and-switches)
   - [Fan Reporting/Control and Temperature Sensors](#fan-reportingcontrol-and-temperature-sensors)
   - [System LEDs Control](#system-leds-control)
@@ -159,6 +161,7 @@ The qnap8528 project is a kernel module for exposing the ITE8528 embedded contro
 ✅ Reading EC firmware version and CPLD version\
 ✅ Changing AC power recovery mode\
 ✅ Changing EuP mode\
+✅ Redundant PSU status (see note)\
 ✅ Fan reporting and control via hwmon (see note)\
 ✅ Temperature reporting via hwmon (see note)\
 ✅ Copy/Reset/Chassis button inputs\
@@ -187,6 +190,15 @@ Before installing, please check the *Supported Models* table and see that your d
 ### Installing on TrueNAS Scale 
 
 > **❗Important**: Updates to the TrueNAS OS will overwrite any changes made during the installation of this module, requiring the installation process to be repeated.
+
+#### Container-based build, loading and cooling
+
+The [TrueNAS container example](examples/truenas/README.md) builds modules against
+the running host's headers and stores a verified build for each kernel version on
+a persistent dataset. The build/load configuration works on its own; a separate,
+optional temperature-based cooling example is included, tested on a TS-873A.
+Build tools run inside a container while the
+host operating system stays read-only.
 
 #### Compiling using Kylian's Docker container
 
@@ -310,6 +322,18 @@ Valid Values for power recovery options:
 |1| Power device back up
 |2| Enter last power state
 
+### Redundant PSU Status
+*Not avaiable on all devices - configuration dependant*
+On models with redundant power supplies whose status is reported by the EC, two read-only attributes are located under `/sys/devices/platform/qnap8528/ec`:
+
+- `psu1_status` - Status of PSU 1
+- `psu2_status` - Status of PSU 2
+
+|Value| Status
+|-|-|
+|0| PSU not OK (no AC input, failed or removed)
+|1| PSU OK
+
 ### Buttons and switches
 Buttons and switches are represented as an input device. They report as `EV_KEY` events and can be read with standard software and libraries (such as `evtest`). The input device is always registered, physical buttons are dependant on QNAP device model.
 
@@ -336,14 +360,16 @@ Note 1: I'm not sure if this is the actual CPU temperatures on system what DO NO
 
 Fans inputs are registered according to device config and report their speed in RPM (under `/sys/class/hwmon/hwmonX/fanY_input`), fan control is done via PWM channels (under `/sys/class/hwmon/hwmonX/pwmX`),
 
-An unimportant side-note: The EC controls fans in groups (multiple fans will be effected by a change to a single PWM channel), there are 4 PWM channels and for each group, if a fan exists in that group, the PWM group will have the same index as the first fan that exists in that group, so for fan #7 (which is in the second group that controls fans #6 and #7) a pwm channel `pwm7` will be created if fan #6 does not exist.:
+Each PWM channel also has a `pwmX_enable` attribute. It reads `1` while the host sets the duty through `pwmX`, and `2` while the EC controls the group in any of QNAP's EC modes (automatic, preset level or custom). Writing `1` selects host control, as any write to `pwmX` does. Writing `2` selects the EC's automatic mode; it does not restore an earlier preset or custom mode.
+
+An unimportant side-note: The EC controls fans in groups (multiple fans will be effected by a change to a single PWM channel). There are 4 PWM channels, one for each group that has a configured fan, and each channel has the same index as the lowest configured fan in its group. For example, if `fan8` is configured and `fan7` is not, the second group's channel is `pwm8`; if both are configured, it is `pwm7`:
 
 |PWM Group | Fans Controlled
 |-|-
-Group 1|Fans 0-5
-Group 2|Fans 6, 7
-Group 3|Fans 20-25
-Group 4|Fans 30-35
+Group 1|`fan1` - `fan6`
+Group 2|`fan7`, `fan8`
+Group 3|`fan21` - `fan26`
+Group 4|`fan31` - `fan36`
 
 **Why fans are no enumerated at runtime:** \
 I experimented with enumerating the fans at runtime by using a combination of checking the fan status in the fan status EC register, checking that the PWM values are between `0` and `255` and that the reported RPM is not a junk value (such as `65535` on my device), however, the RPM check is not enough and the junk value is not always a MAX_SHORT or something nice that can be detected. This method of enumeration also extends the module load. If this feature is requested it will not be hard to add, please create an issue requesting it.
@@ -438,6 +464,7 @@ the driver may still work fine detecting it as the base model without the extra 
 |TS-873AU-RP|Q0520|Q0671|8/8 |
 |TDS-2489FU|Q0530|Q0590|24/26 | ⚠️ See *1
 |TDS-2489FU R2|Q0531|Q0590|24/26 | ⚠️ See *1
+|TS-1253DU-RP|Q05L0|Q05M0|12/12 | ⚠️ See *2, ✅ Tested; thank you @katajakasa
 |TS-886|Q05S0|Q0650|10/10 |
 |TS-686|Q05S0|Q0660|8/8 |
 |TS-886|Q05S1|Q0650|10/10 |
@@ -567,6 +594,7 @@ TS-1264U|Q08R0|Q08X0|12/12 | ⚠️ See *2
 |BA-400|Q0BB1|Q0BL0|6/6 |
 |BA-600|B6493|Q0BK0|8/8 |
 |Qu605|SA1450|SB1360|4/8| ⚠️ See 2
+|Qu805 (TS-865C)|SA1450|SB1370|4/10| ⚠️ See *2, Requires `skip_hw_check`, ✅ Tested; thank you @LiboGuo
 |TS-551|SAJ30|SBK20|2/5| ⚠️ See *2, ✅ Tested; thank you @sunmy78-cloud
 
 *1 Some or all disks LEDs are managed by other hardware (not the EC), if the model is missing 2 disks (e.g `8/10`), it's most likely the internal M.2/NVME ports that do not have an LED associated with them.\

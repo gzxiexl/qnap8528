@@ -22,6 +22,7 @@
 #define QNAP8528_PWR_RECOVERY_REG	0x16
 #define QNAP8528_EUP_SUPPORT_REG	0x101
 #define QNAP8528_EUP_MODE_REG		0x121
+#define QNAP8528_PSU_STATUS_REG		0x45
 
 /**
  * EC VPD entries
@@ -96,7 +97,6 @@
 #define EC_LED_DISK_ERROR_ON_REG    0x15c
 #define EC_LED_DISK_ERROR_OFF_REG   0x15d
 
-#define QNAP8528_HWMON_PWM_BANKS    4
 #define QNAP8528_HWMON_MAX_CHANNELS 38
 
 
@@ -133,6 +133,7 @@ struct qnap8528_device_attribute {
  * @led_ident           Has enclosure ident LED
  * @enc_serial_mb       Flag for location of enclosure serial in VPD tables
 						0 - backplane table, 1 - mainboard table
+ * @psu_status          Has redundant PSUs whose status the EC reports
  */
 struct qnap8528_features {
 	u32 pwr_recovery:1;
@@ -145,6 +146,7 @@ struct qnap8528_features {
 	u32 led_ident:1;
 	u32 enc_serial_mb:1;
 	u32 vpd_bp_table:2;
+	u32 psu_status:1;
 };
 
 /*
@@ -207,7 +209,6 @@ struct qnap8528_system_led {
 
 struct qnap8528_dev_data {
 	struct qnap8528_config  *config;
-	bool hm_pwm_channels[QNAP8528_HWMON_PWM_BANKS];
 	/* Do I really need handles to all my devices?  */
 	struct input_dev	    *input_dev;
 	struct device           *hwmon_dev;
@@ -234,6 +235,9 @@ static ssize_t qnap8528_power_recovery_attr_show(struct device *dev, struct devi
 static ssize_t qnap8528_power_recovery_attr_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
 static ssize_t qnap8528_eup_mode_attr_show(struct device *dev, struct device_attribute *attr, char *buf);
 static ssize_t qnap8528_eup_mode_attr_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count);
+static ssize_t qnap8528_psu_status_show(int psu, char *buf);
+static ssize_t qnap8528_psu1_status_attr_show(struct device *dev, struct device_attribute *attr, char *buf);
+static ssize_t qnap8528_psu2_status_attr_show(struct device *dev, struct device_attribute *attr, char *buf);
 static ssize_t qnap8528_vpd_attr_show(struct device *dev, struct qnap8528_device_attribute *attr, char *buf);
 static ssize_t qnap8528_vpd_parse(int type, int size, char *raw, char *buf);
 
@@ -451,6 +455,33 @@ static struct qnap8528_config qnap8528_configs[] = {
 			{ .name = "u2ssd8", .ec_index = 8, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
 			{ .name = "u2ssd9", .ec_index = 9, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
 			{ .name = "u2ssd10", .ec_index = 10, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+			{ NULL }
+		}
+	},
+	{
+		"TS-1253DU-RP", "Q05L0", "Q05M0",
+		.features = {
+			.pwr_recovery   = 1,
+			.led_status     = 1,
+			.led_jbod       = 1,
+			.led_ident      = 1,
+			.vpd_bp_table	= 1,
+			.psu_status     = 1,
+		},
+		.fans = (u8[]){ 1, 2, 0},
+		.slots = (struct qnap8528_slot_config[]){
+			{ .name = "hdd1", .ec_index = 1, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd2", .ec_index = 2, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd3", .ec_index = 3, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd4", .ec_index = 4, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd5", .ec_index = 5, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd6", .ec_index = 6, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd7", .ec_index = 7, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd8", .ec_index = 8, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd9", .ec_index = 9, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd10", .ec_index = 10, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd11", .ec_index = 11, .has_error = 1, .has_locate = 1},
+			{ .name = "hdd12", .ec_index = 12, .has_error = 1, .has_locate = 1},
 			{ NULL }
 		}
 	},
@@ -3915,6 +3946,29 @@ static struct qnap8528_config qnap8528_configs[] = {
                         { .name = "hdd6", .ec_index = 6, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
                         { .name = "hdd7", .ec_index = 7, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
                         { .name = "hdd8", .ec_index = 8, .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+            { NULL }
+        }
+    },
+    {
+        "QU805", "SA1450", "SB1370",
+        {
+            .led_brightness = 1,
+            .led_status     = 1,
+            .led_usb        = 1,
+            .vpd_bp_table   = 3,
+        },
+        .fans = (u8[]){ 1, 2, 0},
+        .slots = (struct qnap8528_slot_config[]){
+            { .name = "m2ssd1", .ec_index = 1,  .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+            { .name = "m2ssd2", .ec_index = 2,  .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+            { .name = "hdd1",   .ec_index = 3,  .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+            { .name = "hdd2",   .ec_index = 4,  .has_present = 1, .has_active = 1, .has_error = 1, .has_locate = 1},
+            { .name = "hdd3",   .ec_index = 5,  .has_error = 1, .has_locate = 1},
+            { .name = "hdd4",   .ec_index = 6,  .has_error = 1, .has_locate = 1},
+            { .name = "hdd5",   .ec_index = 7,  .has_error = 1, .has_locate = 1},
+            { .name = "hdd6",   .ec_index = 8,  .has_error = 1, .has_locate = 1},
+            { .name = "hdd7",   .ec_index = 9,  .has_error = 1, .has_locate = 1},
+            { .name = "hdd8",   .ec_index = 10, .has_error = 1, .has_locate = 1},
             { NULL }
         }
     },
